@@ -6,7 +6,7 @@ plugins {
 
 val versionMajor = 1
 val versionMinor = 0
-val versionPatch = 33
+val versionPatch = 34
 
 android {
     namespace = "com.tjlabs.tjlabscommon_sdk_android"
@@ -62,7 +62,8 @@ afterEvaluate {
                 from(components["release"])
                 groupId = "com.github.tjlabs"
                 artifactId = "TJLabsCommon-sdk-android"
-                version = "$versionMajor.$versionMinor.$versionPatch"
+                // 로컬 시험 배포는 -PpublishVersion=1.0.34-local 처럼 버전을 바꿔 기존 mavenLocal 산출물을 덮지 않는다
+                version = (findProperty("publishVersion") as String?) ?: "$versionMajor.$versionMinor.$versionPatch"
             }
         }
     }

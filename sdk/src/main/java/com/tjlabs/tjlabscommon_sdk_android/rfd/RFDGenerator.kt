@@ -21,6 +21,8 @@ import java.util.Timer
 import java.util.TimerTask
 
 const val BLE_RESTART_INTERVAL = 5 * 60 * 1000L // 5분
+private const val TAG = "RFDGenerator"
+private const val SCAN_RESTART_GAP_MILLIS = 500L
 
 class RFDGenerator(private val application: Application, val userId : String = "") {
     interface RFDCallback {
@@ -40,6 +42,16 @@ class RFDGenerator(private val application: Application, val userId : String = "
     private var simulationRunnable: Runnable? = null
     private val rfdIntervalMillis = 500L
     private val bleScanWindowTimeMillis = 1000L
+
+    // 백그라운드 스캔 정책 (1.0.34) — 상태는 main 스레드에서 바꾸고, 5 분 재시작 타이머(Timer 스레드)는 읽기만 한다.
+    @Volatile private var backgroundScanEnabled = false
+    /** generateRfd 로 실제 BLE 스캔을 돌리는 중인지 (시뮬레이션 제외) */
+    @Volatile private var isBleScanSession = false
+    /** 백그라운드라 스캔을 멈춰 둔 상태 — 결과를 받을 수 있게 되면(포그라운드 · 잠금 해제) 다시 시작 */
+    @Volatile private var isScanPausedForBackground = false
+    private var foregroundTracker: AppForegroundTracker? = null
+    private val scanStartThrottle = ScanStartThrottle()
+    private var pendingScanStart: Runnable? = null
 
     init {
         setSeiScanSpec()
@@ -164,6 +176,38 @@ class RFDGenerator(private val application: Application, val userId : String = "
         isBackGround = flag
     }
 
+    /**
+     * 앱이 백그라운드일 때(화면 꺼짐 · 다른 앱 · 홈) BLE 스캔을 계속할지. **기본 false — 백그라운드에서는 스캔을 멈춘다.**
+     *
+     * - false (기본): 백그라운드로 가면 스캔을 멈추고, 포그라운드 · 잠금 해제로 돌아오면 바로 다시 시작한다.
+     *   멈춘 동안 RFD 는 빈 값으로 계속 나온다 (`onRfdEmptyMillis` 증가).
+     * - true: 백그라운드에서도 스캔을 계속한다. 백그라운드에서 결과를 정상적으로 받으려면 앱이 **포그라운드 서비스**
+     *   (connectedDevice · location 등) 로 실행돼야 한다 — 없으면 OS 가 스캔을 저전력으로 낮추거나 결과를 보내지 않는다.
+     *   삼성 기기에서는 화면 꺼짐 동안 받은 스캔 결과가 시간당 800 건(8 시간 평균 480 건)을 넘으면 디바이스 케어가
+     *   「배터리 사용량 줄이기」 알림을 띄울 수 있다 — Bluetooth 모듈 AppCurrentConsumptionStats 판정, sdhms 이상 유형 1022.
+     *   화면을 끈 직후 몇 분의 결과만으로도 넘는다 (실측 소모는 작음, 2026-12 s26 재현).
+     *
+     * 두 경우 모두 포그라운드 복귀 때 스캔을 다시 시작한다 (백그라운드에서 시작 · 저전력으로 낮춰진 스캔을 정상 스캔으로).
+     * 실행 중 바꾸면 바로 적용된다. main 스레드 밖에서 불러도 된다.
+     */
+    fun setBackgroundScanEnabled(enabled: Boolean) {
+        runOnMain {
+            if (backgroundScanEnabled == enabled) return@runOnMain
+            backgroundScanEnabled = enabled
+            TJLabsCommonLog.i(TAG, "background scan ${if (enabled) "enabled" else "disabled"}")
+            val tracker = foregroundTracker ?: return@runOnMain
+            if (!isBleScanSession) return@runOnMain
+            if (enabled && isScanPausedForBackground) {
+                // 백그라운드에서도 스캔하기로 — 지금 다시 시작 (결과는 포그라운드 서비스가 있을 때만)
+                resumeScan("background scan enabled")
+            } else if (!enabled && !tracker.isForeground) {
+                pauseScanForBackground()
+            }
+        }
+    }
+
+    fun isBackgroundScanEnabled(): Boolean = backgroundScanEnabled
+
     fun generateRfd(
         minRssiThreshold : Int = -100,
         maxRssiThreshold : Int = -40,
@@ -189,10 +233,19 @@ class RFDGenerator(private val application: Application, val userId : String = "
         tjLabsBluetoothManager.setMinRssiThreshold(minRssiThreshold)
         tjLabsBluetoothManager.setMaxRssiThreshold(maxRssiThreshold)
 
+        isBleScanSession = true
+        isScanPausedForBackground = false
         if (isBleScanAvailable()) {
-            val (isStartSuccess, startMessage) = tjLabsBluetoothManager.startScan()
-            if (!isStartSuccess) {
-                callback.onRfdError(RFDErrorCode.PERMISSION_DENIED, startMessage)
+            if (!backgroundScanEnabled && !isAppForegroundNow()) {
+                // 백그라운드에서 시작 — 스캔은 포그라운드 복귀 때 (스캔 결과 콜백 · RFD 타이머는 그대로 돈다)
+                isScanPausedForBackground = true
+                TJLabsCommonLog.i(TAG, "generateRfd in background: BLE scan paused until foreground")
+            } else {
+                scanStartThrottle.recordStart(SystemClock.elapsedRealtime())
+                val (isStartSuccess, startMessage) = tjLabsBluetoothManager.startScan()
+                if (!isStartSuccess) {
+                    callback.onRfdError(RFDErrorCode.PERMISSION_DENIED, startMessage)
+                }
             }
         } else {
             tjLabsBluetoothManager.stopScan()
@@ -236,13 +289,106 @@ class RFDGenerator(private val application: Application, val userId : String = "
         //ble manager를 재시작한다.
         timer.schedule(object : TimerTask() {
             override fun run() {
+                // 백그라운드라 멈춰 둔 스캔은 다시 켜지 않는다 (포그라운드 복귀 때 시작)
+                if (isScanPausedForBackground) return
                 tjLabsBluetoothManager.stopScan(restart = true)
                 //이용 불가인 경우 다음 타이머 동작 시 다시 체크 후 시작됨.
                 if (isBleScanAvailable()) {
+                    scanStartThrottle.recordStart(SystemClock.elapsedRealtime())
                     tjLabsBluetoothManager.startScan()
                 }
             }
         }, BLE_RESTART_INTERVAL, BLE_RESTART_INTERVAL)
+
+        runOnMain { startForegroundTracking() }
+    }
+
+    // ---- 백그라운드 스캔 정책 (main 스레드) ----
+
+    private fun startForegroundTracking() {
+        if (!isBleScanSession) return
+        foregroundTracker?.unregister()
+        foregroundTracker = AppForegroundTracker(application) { foreground, usable ->
+            onAppStateChanged(foreground, usable)
+        }.also { it.register() }
+        // 이미 백그라운드면 (등록 시점엔 콜백이 없으므로) 여기서 멈춘다
+        if (!backgroundScanEnabled && foregroundTracker?.isForeground == false) pauseScanForBackground()
+    }
+
+    private fun stopForegroundTracking() {
+        foregroundTracker?.unregister()
+        foregroundTracker = null
+        pendingScanStart?.let { simulationHandler.removeCallbacks(it) }
+        pendingScanStart = null
+    }
+
+    private fun onAppStateChanged(foreground: Boolean, usable: Boolean) {
+        if (!isBleScanSession) return
+        TJLabsCommonLog.i(TAG, "app state: foreground=$foreground usable=$usable backgroundScanEnabled=$backgroundScanEnabled")
+        when {
+            !foreground && !backgroundScanEnabled -> pauseScanForBackground()
+            // 포그라운드 복귀 (잠금 해제까지) — 멈춰 둔 스캔은 시작, 계속 돌던 스캔(백그라운드 허용)은 정상 스캔으로 다시 시작
+            usable -> resumeScan(if (isScanPausedForBackground) "foreground" else "foreground restart")
+        }
+    }
+
+    private fun pauseScanForBackground() {
+        if (isScanPausedForBackground) return
+        isScanPausedForBackground = true
+        pendingScanStart?.let { simulationHandler.removeCallbacks(it) }
+        pendingScanStart = null
+        tjLabsBluetoothManager.stopScan(restart = true)
+        bleScanInfoSet.clear()
+        TJLabsCommonLog.i(TAG, "BLE scan paused: app in background (background scan disabled)")
+    }
+
+    /** 스캔을 (다시) 시작 — 이미 돌고 있으면 멈췄다가 시작한다. 30 초 5 회 스로틀에 걸리지 않게 필요하면 미룬다. */
+    private fun resumeScan(reason: String) {
+        pendingScanStart?.let { simulationHandler.removeCallbacks(it) }
+        val wasPaused = isScanPausedForBackground
+        isScanPausedForBackground = false
+        if (!wasPaused) tjLabsBluetoothManager.stopScan(restart = true)
+        val start = Runnable {
+            pendingScanStart = null
+            if (!isBleScanSession || isScanPausedForBackground) return@Runnable
+            val wait = scanStartThrottle.delayBeforeStart(SystemClock.elapsedRealtime())
+            if (wait > 0L) {
+                TJLabsCommonLog.w(TAG, "BLE scan start ($reason) delayed ${wait}ms: startScan throttle (5 per 30 s)")
+                val retry = Runnable { pendingScanStart = null; resumeScanNow(reason) }
+                pendingScanStart = retry
+                simulationHandler.postDelayed(retry, wait)
+                return@Runnable
+            }
+            resumeScanNow(reason)
+        }
+        pendingScanStart = start
+        // 멈춘 직후 바로 시작하면 스캐너 슬롯 정리가 안 될 수 있어 잠깐 둔다 (기존 재시작들과 같은 0.5 s)
+        simulationHandler.postDelayed(start, if (wasPaused) 0L else SCAN_RESTART_GAP_MILLIS)
+    }
+
+    private fun resumeScanNow(reason: String) {
+        if (!isBleScanSession || isScanPausedForBackground) return
+        if (!isBleScanAvailable()) {
+            TJLabsCommonLog.w(TAG, "BLE scan start ($reason) skipped: BLE unavailable")
+            return
+        }
+        scanStartThrottle.recordStart(SystemClock.elapsedRealtime())
+        val (ok, msg) = tjLabsBluetoothManager.startScan()
+        TJLabsCommonLog.i(TAG, "BLE scan started ($reason): $msg")
+        if (!ok) TJLabsCommonLog.w(TAG, "BLE scan start ($reason) failed: $msg")
+    }
+
+    private fun isAppForegroundNow(): Boolean {
+        foregroundTracker?.let { return it.isForeground }
+        return runCatching {
+            val info = android.app.ActivityManager.RunningAppProcessInfo()
+            android.app.ActivityManager.getMyMemoryState(info)
+            info.importance <= android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE
+        }.getOrDefault(true)
+    }
+
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) block() else simulationHandler.post(block)
     }
 
     fun loadRfdData(application: Application, fileName : String) : Boolean {
@@ -385,6 +531,9 @@ class RFDGenerator(private val application: Application, val userId : String = "
     }
 
     fun stopRfdGeneration() {
+        isBleScanSession = false
+        isScanPausedForBackground = false
+        runOnMain { stopForegroundTracking() }
         rfdTimer?.cancel()
         rfdTimer = null
         simulationRunnable?.let { simulationHandler.removeCallbacks(it) }
