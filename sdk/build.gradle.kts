@@ -4,41 +4,50 @@ plugins {
     id("maven-publish")
 }
 
-val versionMajor = 1
-val versionMinor = 0
-val versionPatch = 34
+// SDK 버전은 3.MINOR.PATCH (jupiter-sdk-3.0 docs/versioning.md). 정식 배포는 3.1.0 부터.
+val commonSdkVersion = "3.0.0"
+
+val sdkGitHash: String = try {
+    val proc = ProcessBuilder("git", "rev-parse", "--short=12", "HEAD")
+        .directory(rootDir).redirectErrorStream(true).start()
+    proc.waitFor()
+    proc.inputStream.bufferedReader().readText().trim().ifEmpty { "unknown" }
+} catch (_: Throwable) { "unknown" }
 
 android {
     namespace = "com.tjlabs.tjlabscommon_sdk_android"
-    compileSdk = 34
+    compileSdk = 35
 
     defaultConfig {
         minSdk = 26
+        buildConfigField("String", "TJLABS_COMMON_SDK_VERSION", "\"$commonSdkVersion\"")
+        buildConfigField("String", "TJLABS_COMMON_SDK_GIT_HASH", "\"$sdkGitHash\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         consumerProguardFiles("consumer-rules.pro")
     }
 
+    buildFeatures {
+        buildConfig = true
+    }
+
     buildTypes {
         release {
-            isMinifyEnabled = true
-            proguardFiles(
-                getDefaultProguardFile("proguard-android-optimize.txt"),
-                "proguard-rules.pro"
-            )
+            isMinifyEnabled = false
         }
     }
 
+    // Jupiter SDK 3.0 과 같은 바이트코드 대상 (JVM 11).
     compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_1_8
-        targetCompatibility = JavaVersion.VERSION_1_8
+        sourceCompatibility = JavaVersion.VERSION_11
+        targetCompatibility = JavaVersion.VERSION_11
     }
 
     kotlinOptions {
-        jvmTarget = "1.8"
+        jvmTarget = "11"
     }
 
-    buildFeatures {
-        buildConfig = true
+    testOptions {
+        unitTests.all { it.useJUnitPlatform() }
     }
 
     publishing {
@@ -49,10 +58,9 @@ android {
 }
 
 dependencies {
-    implementation(libs.androidx.core.ktx.v131)
-    testImplementation(libs.junit)
-    androidTestImplementation(libs.androidx.junit)
-    androidTestImplementation(libs.androidx.espresso.core)
+    testImplementation(kotlin("test"))
+    testImplementation("org.junit.jupiter:junit-jupiter:5.11.3")
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 
 afterEvaluate {
@@ -62,8 +70,7 @@ afterEvaluate {
                 from(components["release"])
                 groupId = "com.github.tjlabs"
                 artifactId = "TJLabsCommon-sdk-android"
-                // 로컬 시험 배포는 -PpublishVersion=1.0.34-local 처럼 버전을 바꿔 기존 mavenLocal 산출물을 덮지 않는다
-                version = (findProperty("publishVersion") as String?) ?: "$versionMajor.$versionMinor.$versionPatch"
+                version = commonSdkVersion
             }
         }
     }
