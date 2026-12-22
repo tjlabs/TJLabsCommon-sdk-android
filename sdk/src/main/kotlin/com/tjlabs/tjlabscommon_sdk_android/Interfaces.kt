@@ -69,6 +69,9 @@ interface MeasurementRecorder {
     fun recordSensor(sample: SensorSample)
     fun recordEvent(event: RecordEvent)
     suspend fun close()
+
+    /** 그 기록에서 만든 파일, 종류 순서(rfd, uvd, sensor, event). 쓰지 않은 종류는 없다. 업로드는 [close] 뒤에 부른다 ([C-Common-91]). */
+    fun files(): List<RecordedFile>
 }
 
 @CommonInternalApi

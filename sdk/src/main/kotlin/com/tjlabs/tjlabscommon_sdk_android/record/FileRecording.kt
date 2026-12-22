@@ -7,6 +7,8 @@ import com.tjlabs.tjlabscommon_sdk_android.MeasurementReplayer
 import com.tjlabs.tjlabscommon_sdk_android.ReceivedForce
 import com.tjlabs.tjlabscommon_sdk_android.RecordError
 import com.tjlabs.tjlabscommon_sdk_android.RecordEvent
+import com.tjlabs.tjlabscommon_sdk_android.RecordKind
+import com.tjlabs.tjlabscommon_sdk_android.RecordedFile
 import com.tjlabs.tjlabscommon_sdk_android.Recording
 import com.tjlabs.tjlabscommon_sdk_android.RecordingSession
 import com.tjlabs.tjlabscommon_sdk_android.ReplayError
@@ -18,8 +20,6 @@ import java.io.BufferedWriter
 import java.io.File
 
 private const val TAG = "Recorder"
-
-internal enum class RecordKind(val suffix: String) { RFD("rfd"), UVD("uvd"), SENSOR("sensor"), EVENT("event") }
 
 internal fun recordingBaseName(name: String): String = name.trim().ifEmpty { "unknown" }.replace("\\s+".toRegex(), "_")
 
@@ -47,6 +47,8 @@ internal class FileMeasurementRecorder(
     private val env: HeaderEnv,
 ) : MeasurementRecorder {
     private val writers = HashMap<RecordKind, BufferedWriter?>()
+    /** [closeNow] 뒤에도 [files] 가 연 종류를 알도록 남긴다. */
+    private val opened = HashSet<RecordKind>()
     private var closed = false
     private var sensorBias: MagBias? = null
     private var sensorModel: String? = null
@@ -88,6 +90,14 @@ internal class FileMeasurementRecorder(
         w
     }.onFailure { CommonLog.e(TAG, "open ${kind.suffix}", it) }.getOrNull()
 
+    /** 한 번이라도 연 종류의 파일 ([C-Common-91], [C-Common-40]). 순서는 [RecordKind] 선언 순서. */
+    @Synchronized
+    override fun files(): List<RecordedFile> = RecordKind.entries
+        .filter { writers.containsKey(it) || it in opened }
+        .map { it to recordingFile(dir, session, it) }
+        .filter { (_, f) -> f.exists() }
+        .map { (k, f) -> RecordedFile(k, f.name, f.absolutePath) }
+
     override suspend fun close() {
         withContext(Dispatchers.IO) { closeNow() }
     }
@@ -97,6 +107,7 @@ internal class FileMeasurementRecorder(
         if (closed) return
         closed = true
         for (w in writers.values) runCatching { w?.flush(); w?.close() }
+        opened.addAll(writers.keys)
         writers.clear()
     }
 

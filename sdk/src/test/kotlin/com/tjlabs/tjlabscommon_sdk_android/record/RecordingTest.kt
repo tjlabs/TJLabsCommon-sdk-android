@@ -3,6 +3,7 @@ package com.tjlabs.tjlabscommon_sdk_android.record
 import com.tjlabs.tjlabscommon_sdk_android.MagBias
 import com.tjlabs.tjlabscommon_sdk_android.ReceivedForce
 import com.tjlabs.tjlabscommon_sdk_android.RecordEvent
+import com.tjlabs.tjlabscommon_sdk_android.RecordKind
 import com.tjlabs.tjlabscommon_sdk_android.RecordError
 import com.tjlabs.tjlabscommon_sdk_android.RecordingSession
 import com.tjlabs.tjlabscommon_sdk_android.ReplayError
@@ -104,6 +105,20 @@ class RecordingTest {
     }
 
     /** [C-Common-60] 읽을 수 없는 줄은 파일 이름과 1부터 센 줄 번호. */
+    /** [C-Common-91] files(): 쓴 종류만, 종류 순서로, close 뒤에도 같다. */
+    @Test
+    fun filesListsWrittenKindsInOrder(@TempDir dir: File) = runBlocking {
+        val rec = FileMeasurementRecorder.create(dir, "user 1", 42L, env)
+        assertTrue(rec.files().isEmpty())
+        rec.recordEvent(RecordEvent(43, 1, ""))
+        rec.recordRfd(ReceivedForce(44, mapOf("TJ-1" to -70.0), 1000.0))
+        rec.close()
+        val f = rec.files()
+        assertEquals(listOf(RecordKind.RFD, RecordKind.EVENT), f.map { it.kind })
+        assertEquals(listOf("user_1_42_rfd.jsonl", "user_1_42_event.jsonl"), f.map { it.fileName })
+        assertTrue(f.all { File(it.path).isFile && File(it.path).parentFile == dir.absoluteFile })
+    }
+
     @Test
     fun invalidFormat(@TempDir dir: File) {
         File(dir, "a_9_rfd.jsonl").writeText(JsonLines.rfd(ReceivedForce(1, emptyMap(), 0.0)) + "\n{oops\n")

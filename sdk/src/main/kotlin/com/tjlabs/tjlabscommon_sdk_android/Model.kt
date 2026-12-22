@@ -155,6 +155,18 @@ data class RecordingSession(
     val startTime: Long,
 )
 
+/** 기록 파일의 종류 ([C-Common-91]). [suffix] 는 파일 이름 끝의 종류 이름이다. */
+@CommonInternalApi
+enum class RecordKind(val suffix: String) { RFD("rfd"), UVD("uvd"), SENSOR("sensor"), EVENT("event") }
+
+/** 기록 한 건에서 만든 파일 하나 ([C-Common-91]). [fileName] 은 `<name>_<startTime>_<종류>.jsonl`, [path] 는 단말의 절대 경로. */
+@CommonInternalApi
+data class RecordedFile(
+    val kind: RecordKind,
+    val fileName: String,
+    val path: String,
+)
+
 @CommonInternalApi
 data class Recording(
     val session: RecordingSession,
