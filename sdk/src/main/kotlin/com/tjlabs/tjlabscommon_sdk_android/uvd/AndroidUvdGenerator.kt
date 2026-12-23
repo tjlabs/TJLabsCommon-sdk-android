@@ -93,7 +93,7 @@ internal class AndroidUvdGenerator(
         }
     }
 
-    override fun startUvdReplay(uvds: List<UserVelocity>, stops: List<VehicleStop>) {
+    override fun startUvdReplay(uvds: List<UserVelocity>, stops: List<VehicleStop>, originTime: Long) {
         synchronized(lock) {
             if (_state.value != UvdState.IDLE) return
             if (uvds.isEmpty() && stops.isEmpty()) return
@@ -103,7 +103,7 @@ internal class AndroidUvdGenerator(
             val r = Run(null, null, realtime = false)
             run = r
             _state.value = UvdState.REPLAYING
-            r.chain(items, { it.first }) { (_, v) ->
+            r.chain(items, { it.first }, originTime) { (_, v) -> // [C-Common-80], [C-Common-81]
                 when (v) {
                     is UserVelocity -> emitUvd(r, v)
                     is VehicleStop -> emitStop(r, v)
@@ -112,7 +112,7 @@ internal class AndroidUvdGenerator(
         }
     }
 
-    override fun startSensorReplay(samples: List<SensorSample>, config: UvdConfig, bias: MagBias?) {
+    override fun startSensorReplay(samples: List<SensorSample>, config: UvdConfig, bias: MagBias?, originTime: Long) {
         synchronized(lock) {
             if (_state.value != UvdState.IDLE) return
             if (samples.isEmpty()) return
@@ -120,7 +120,7 @@ internal class AndroidUvdGenerator(
             val r = Run(engine, config, realtime = false)
             run = r
             _state.value = UvdState.REPLAYING
-            r.chain(samples, { it.mobileTime }) { s ->
+            r.chain(samples, { it.mobileTime }, originTime) { s -> // [C-Common-88]~[C-Common-90]: 넣은 때 바로 낸다
                 val out = synchronized(r) { engine.onTick(s) } ?: return@chain
                 out.uvd?.let { emitUvd(r, it) }
                 out.stop?.let { emitStop(r, it) }
@@ -256,15 +256,19 @@ internal class AndroidUvdGenerator(
         }
 
         /** 기록된 시각 간격대로 하나씩. 첫 값은 바로. */
-        fun <T> chain(items: List<T>, timeOf: (T) -> Long, emit: (T) -> Unit) {
+        /** 값마다 재생을 시작한 순간 + (`timeOf − originTime`) 에 낸다. 지난 값은 바로, 순서는 그대로. 간격을 앞 값 기준으로 이어 재지 않아 오차가 쌓이지 않는다. */
+        fun <T> chain(items: List<T>, timeOf: (T) -> Long, originTime: Long, emit: (T) -> Unit) {
+            val start = android.os.SystemClock.elapsedRealtime()
             fun step(i: Int) {
                 if (closed) return
                 try { emit(items[i]) } catch (e: Throwable) { CommonLog.e(TAG, "replay", e) }
                 if (i == items.lastIndex) { finishReplay(this); return }
-                val wait = (timeOf(items[i + 1]) - timeOf(items[i])).coerceAtLeast(0)
+                val due = start + (timeOf(items[i + 1]) - originTime)
+                val wait = (due - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0)
                 executor.schedule({ step(i + 1) }, wait, TimeUnit.MILLISECONDS)
             }
-            executor.execute { step(0) }
+            val first = (timeOf(items[0]) - originTime).coerceAtLeast(0)
+            executor.schedule({ step(0) }, first, TimeUnit.MILLISECONDS)
         }
 
         fun shutdown() {

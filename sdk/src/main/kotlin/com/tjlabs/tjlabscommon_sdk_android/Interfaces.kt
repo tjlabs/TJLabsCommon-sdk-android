@@ -16,8 +16,11 @@ interface RfdGenerator {
     /** [C-Common-03]~[C-Common-08]. 실패하면 [RfdError]. `idle` 이 아니면 아무 일도 하지 않는다. */
     suspend fun start(config: RfdConfig)
 
-    /** 기록한 RFD 를 `mobileTime` 간격대로 다시 낸다. 첫 값은 500 ms 뒤 (platform.md "재생"). */
-    fun startReplay(rfds: List<ReceivedForce>)
+    /**
+     * 기록한 RFD 를 다시 낸다. 각 값은 재생을 시작한 순간에서 `mobileTime + 500 − originTime`(ms) 뒤 [C-Common-79],
+     * 이미 지난 값은 바로, 순서대로 [C-Common-81]. [originTime] 은 보통 `RecordingSession.startTime`.
+     */
+    fun startReplay(rfds: List<ReceivedForce>, originTime: Long)
 
     fun stop()
 
@@ -43,9 +46,11 @@ interface UvdGenerator {
 
     fun start(config: UvdConfig)
 
-    fun startUvdReplay(uvds: List<UserVelocity>, stops: List<VehicleStop>)
+    /** UVD 와 정지를 재생을 시작한 순간에서 `mobileTime − originTime`(ms) 뒤에 낸다 [C-Common-80], 지난 값은 바로 [C-Common-81]. */
+    fun startUvdReplay(uvds: List<UserVelocity>, stops: List<VehicleStop>, originTime: Long)
 
-    fun startSensorReplay(samples: List<SensorSample>, config: UvdConfig, bias: MagBias?)
+    /** 표본을 재생을 시작한 순간에서 `mobileTime − originTime`(ms) 뒤에 넣는다 [C-Common-88]~[C-Common-90]. [bias]: 기록 머리 줄의 `uvd_bias`. */
+    fun startSensorReplay(samples: List<SensorSample>, config: UvdConfig, bias: MagBias?, originTime: Long)
 
     fun stop()
 

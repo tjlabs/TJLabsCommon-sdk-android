@@ -94,16 +94,16 @@ internal class AndroidRfdGenerator(private val app: Application) : RfdGenerator 
         awaitOnMain { s.startOnMain() }
     }
 
-    override fun startReplay(rfds: List<ReceivedForce>) {
+    override fun startReplay(rfds: List<ReceivedForce>, originTime: Long) {
         synchronized(lock) {
             if (_state.value != RfdState.Idle) return
             if (rfds.isEmpty()) return
             val ex = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "tjcommon-rfd-replay").apply { isDaemon = true } }
             replay = ex
             _state.value = RfdState.Replaying
-            val t0 = rfds.first().mobileTime
+            // [C-Common-79] mobileTime + 500 − originTime 뒤, [C-Common-81] 지난 값은 바로 (같은 지연은 넣은 순서대로 돈다)
             rfds.forEachIndexed { i, r ->
-                val delay = RFD_INTERVAL_MS + (r.mobileTime - t0).coerceAtLeast(0)
+                val delay = (r.mobileTime + RFD_INTERVAL_MS - originTime).coerceAtLeast(0)
                 ex.schedule({
                     synchronized(lock) {
                         if (replay !== ex) return@schedule
